@@ -35,15 +35,36 @@ npm install
 
 ---
 
+## Interactive CLI
+
+```bash
+npm run cli
+# or, if linked globally: md-chokidar
+```
+
+Lists every project defined in the `projects` array of `md-chokidar.config.json`, navigable with the arrow keys. Selecting a project shows its live Watch/Restore status and lets you:
+
+- **Start watch** — spawns a detached background watcher for that project (keeps running after the CLI exits). Logs go to `.run/<project>.watch.log`.
+- **Stop watch** — sends `SIGTERM` to the running watcher.
+- **Run restore** — runs the restore process for that project, streaming output to the terminal.
+
+Each action is guarded by a PID-file lock (`.run/<project>.<action>.pid`): trying to start a watch or restore that's already running for a project shows an error instead of starting a duplicate process.
+
+---
+
 ## Configuration — `md-chokidar.config.json`
 
-All persistent settings live in `md-chokidar.config.json` at the project root.
+All persistent settings live in `md-chokidar.config.json` at the project root. Copy `md-chokidar.config.example.json` to get started.
 
 ```json
 {
   "baseDir": "/Users/you/projects/AI/AI-Ops-Nexus",
   "fileToWatch": ["*.md", "*.mdc"],
-  "startWithScan": true
+  "startWithScan": true,
+  "projects": [
+    { "name": "my-app", "path": "/Users/you/projects/my-app" },
+    { "name": "another-app", "path": "/Users/you/projects/another-app", "fileToWatch": ["*.md"] }
+  ]
 }
 ```
 
@@ -52,6 +73,7 @@ All persistent settings live in `md-chokidar.config.json` at the project root.
 | `baseDir`       | `string`   | Yes      | Absolute path to the directory where all centralized files are stored. Created if it doesn't exist |
 | `fileToWatch`   | `string[]` | No       | Glob patterns for files to watch (e.g. `["*.md", "*.mdc"]`). Used when `--watch-for` is not passed via CLI |
 | `startWithScan` | `boolean`  | No       | If `true`, scan and process all existing matching files when the watcher starts. Default: `false` |
+| `projects`      | `object[]` | No       | Projects listed in the [interactive CLI](#interactive-cli). Each entry needs a `path`; `name` defaults to the last path segment. `fileToWatch`/`startWithScan` per entry override the top-level defaults |
 
 ### Option details
 

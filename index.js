@@ -3,6 +3,8 @@
 const path = require('path');
 const fs = require('fs');
 const chokidar = require('chokidar');
+const { acquireLock } = require('./lib/pid');
+const { ensureDir, getProjectNameFromPath, globToRegex, matchesPattern, findMatchingFiles, linkFile, mirrorPath, cleanupIfDangling } = require('./lib/linker');
 
 const CONFIG_PATH = path.join(__dirname, 'md-chokidar.config.json');
 
@@ -20,48 +22,6 @@ function loadConfig() {
 }
 
 /**
- * Path arg: last segment when split by '/' = project name.
- * Example: /Users/nikeshmkj/projects/AI/AI-Ops-Nexus/MyProject -> "MyProject"
- */
-function getProjectNameFromPath(dirPath) {
-  const normalized = path.resolve(dirPath).split(path.sep).join('/');
-  const parts = normalized.split('/').filter(Boolean);
-  return parts.length ? parts[parts.length - 1] : path.basename(dirPath);
-}
-
-function ensureDir(dirPath) {
-  fs.mkdirSync(dirPath, { recursive: true });
-}
-
-function globToRegex(pattern) {
-  const escaped = pattern.replace(/[.+^${}()|[\]\\]/g, '\\$&');
-  return new RegExp(`^${escaped.replace(/\*/g, '.*')}$`);
-}
-
-/**
- * Copy file to baseDir/projectName/<relative-path-from-targetDir>,
- * remove the original, and create a symlink at the original path to the copy.
- * Skips files that are already symlinks (already managed).
- */
-function copyMd(sourcePath, baseDir, projectName, targetDir) {
-  let lstat;
-  try { lstat = fs.lstatSync(sourcePath); } catch { return; }
-  if (lstat.isSymbolicLink()) return;
-
-  const relPath = path.relative(targetDir, sourcePath);
-  const destPath = path.join(baseDir, projectName, relPath);
-  try {
-    ensureDir(path.dirname(destPath));
-    fs.copyFileSync(sourcePath, destPath);
-    fs.unlinkSync(sourcePath);
-    fs.symlinkSync(path.resolve(destPath), sourcePath);
-    console.log(`[copied & linked] ${sourcePath} -> ${destPath}`);
-  } catch (e) {
-    console.error(`[error] failed to process ${sourcePath}: ${e.message}`);
-  }
-}
-
-/**
  * Parse named CLI arguments from process.argv.
  * Supports:
  *   --watch-for <pattern>          comma-separated glob patterns
@@ -70,16 +30,25 @@ function copyMd(sourcePath, baseDir, projectName, targetDir) {
  */
 function parseArgs() {
   const args = process.argv.slice(2);
-  const result = { path: null, watchFor: null, startWithScan: null };
+  const result = { path: null, watchFor: null, startWithScan: null, name: null, deleteOriginal: null, watchFilesFile: null };
 
   for (let i = 0; i < args.length; i++) {
     if (args[i] === '--watch-for' && i + 1 < args.length) {
       result.watchFor = args[++i];
+    } else if (args[i] === '--name' && i + 1 < args.length) {
+      result.name = args[++i];
+    } else if (args[i] === '--watch-files-file' && i + 1 < args.length) {
+      result.watchFilesFile = args[++i];
     } else if (args[i] === '--start-with-scan') {
       const next = args[i + 1];
       if (next === 'false') { result.startWithScan = false; i++; }
       else if (next === 'true') { result.startWithScan = true; i++; }
       else { result.startWithScan = true; }
+    } else if (args[i] === '--delete-original') {
+      const next = args[i + 1];
+      if (next === 'false') { result.deleteOriginal = false; i++; }
+      else if (next === 'true') { result.deleteOriginal = true; i++; }
+      else { result.deleteOriginal = true; }
     } else if (!result.path && !args[i].startsWith('--')) {
       result.path = args[i];
     }
@@ -106,12 +75,16 @@ function run() {
   const cliArgs = parseArgs();
 
   if (!cliArgs.path) {
-    console.log('Usage: node index.js <path> --watch-for <patterns> [--start-with-scan [true|false]]');
+    console.log('Usage: node index.js <path> --watch-for <patterns> [--start-with-scan [true|false]] [--name <name>]');
     console.log('  <path>                last segment is the project name. Example: .../AI-Ops-Nexus/MyProject');
     console.log('  --watch-for           comma-separated glob patterns, e.g. "*.md,*.mdc"');
     console.log('                        (optional if "fileToWatch" is set in md-chokidar.config.json)');
     console.log('  --start-with-scan     scan existing files on startup (default: true)');
     console.log('                        pass "false" to disable: --start-with-scan false');
+    console.log('  --name                override the project name used for baseDir/lock (default: last path segment)');
+    console.log('  --delete-original     replace originals with symlinks and move real files into baseDir (default: false)');
+    console.log('                        pass "false" to keep originals in place and only symlink from baseDir');
+    console.log('  --watch-files-file    path to a JSON file listing specific relative paths to watch/link, instead of every file matching the patterns');
     process.exit(1);
   }
 
@@ -129,37 +102,88 @@ function run() {
     ? cliArgs.startWithScan
     : (config.startWithScan === true);
 
+  // CLI flag > config file > default (false) — keep originals in place unless asked to delete them
+  const deleteOriginal = cliArgs.deleteOriginal !== null
+    ? cliArgs.deleteOriginal
+    : (config.deleteOriginal === true);
+
   const targetDir = path.resolve(cliArgs.path);
-  const projectName = getProjectNameFromPath(targetDir);
+  const projectName = cliArgs.name || getProjectNameFromPath(targetDir);
   const projectDir = path.join(baseDir, projectName);
   ensureDir(projectDir);
 
-  const patternRegexes = patterns.map(globToRegex);
+  try {
+    acquireLock(projectName, 'watch');
+  } catch (e) {
+    if (e.code === 'ALREADY_RUNNING') {
+      console.error(`[error] ${e.message}`);
+      process.exit(1);
+    }
+    throw e;
+  }
 
-  const matchesPattern = (filePath) => {
-    return patternRegexes.some(re => re.test(path.basename(filePath)));
+  const patternRegexes = patterns.map(globToRegex);
+  const isMatch = (filePath) => matchesPattern(filePath, patternRegexes);
+
+  // Optional: restrict watching/linking to an explicit file list instead of
+  // every file matching the patterns. Populated via the CLI's "Select files
+  // to watch" action, which persists relative paths into the project's
+  // config entry and passes them here as a JSON file.
+  let restrictSet = null;
+  if (cliArgs.watchFilesFile) {
+    let relPaths;
+    try {
+      relPaths = JSON.parse(fs.readFileSync(cliArgs.watchFilesFile, 'utf8'));
+    } catch (e) {
+      console.error(`[error] failed to read --watch-files-file: ${e.message}`);
+      process.exit(1);
+    }
+    restrictSet = new Set(relPaths.map((rp) => path.resolve(targetDir, rp)));
   }
 
   console.log(`Base dir        : ${baseDir}`);
   console.log(`Project         : ${projectName} -> ${projectDir}`);
   console.log(`Patterns        : ${patterns.join(', ')}`);
   console.log(`Start-with-scan : ${startWithScan}`);
+  console.log(`Delete-original : ${deleteOriginal}`);
+  console.log(`Watch files     : ${restrictSet ? `${restrictSet.size} explicit file(s)` : 'all matching patterns'}`);
   console.log(`Watching under  : ${targetDir}\n`);
 
   function scanDir(dir) {
-    let entries;
-    try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch { return; }
-    for (const entry of entries) {
-      const fullPath = path.join(dir, entry.name);
-      if (entry.isDirectory()) {
-        if (!/node_modules/.test(fullPath)) scanDir(fullPath);
-      } else if (matchesPattern(fullPath)) {
-        copyMd(fullPath, baseDir, projectName, targetDir);
-      }
+    if (restrictSet) {
+      [...restrictSet]
+        .map((p) => ({ path: p, relPath: path.relative(targetDir, p) }))
+        .filter((f) => fs.existsSync(f.path) && !fs.lstatSync(f.path).isSymbolicLink())
+        .forEach((f) => linkFile(f.path, baseDir, projectName, targetDir, deleteOriginal));
+      return;
     }
+    findMatchingFiles(dir, patterns, { baseDir, projectName })
+      .filter((f) => !f.isSymlink)
+      .forEach((f) => linkFile(f.path, baseDir, projectName, targetDir, deleteOriginal));
   }
 
-  const watcher = chokidar.watch(targetDir, {
+  const resolvedTargetDir = path.resolve(targetDir);
+  const isUnderTargetDir = (filePath) => {
+    const resolved = path.resolve(filePath);
+    return resolved === resolvedTargetDir || resolved.startsWith(resolvedTargetDir + path.sep);
+  };
+
+  // Resolve filePath to its targetDir-side counterpart, whichever side it's on.
+  const targetSideOf = (filePath) => {
+    const resolved = path.resolve(filePath);
+    return isUnderTargetDir(resolved) ? resolved : mirrorPath(resolved, baseDir, projectName, targetDir);
+  };
+  const inScope = (filePath) => {
+    if (!restrictSet) return true;
+    const targetSide = targetSideOf(filePath);
+    return !!targetSide && restrictSet.has(path.resolve(targetSide));
+  };
+
+  // What to watch: either the whole source+baseDir trees (default), or just
+  // the explicit files plus the whole baseDir tree (for delete-side cleanup).
+  const watchPaths = restrictSet ? [...restrictSet, projectDir] : [targetDir, projectDir];
+
+  const watcher = chokidar.watch(watchPaths, {
     ignored: /(^|[/\\])node_modules([/\\]|$)/,
     ignoreInitial: true,
     persistent: true,
@@ -168,15 +192,23 @@ function run() {
 
   watcher
     .on('add', (filePath) => {
-      if (!matchesPattern(filePath)) return;
-      copyMd(filePath, baseDir, projectName, targetDir);
+      if (!isUnderTargetDir(filePath)) return; // baseDir only ever receives files via linkFile
+      if (!isMatch(filePath)) return;
+      if (!inScope(filePath)) return;
+      linkFile(filePath, baseDir, projectName, targetDir, deleteOriginal);
     })
     .on('change', (filePath) => {
-      if (!matchesPattern(filePath)) return;
-      copyMd(filePath, baseDir, projectName, targetDir);
+      if (!isUnderTargetDir(filePath)) return;
+      if (!isMatch(filePath)) return;
+      if (!inScope(filePath)) return;
+      linkFile(filePath, baseDir, projectName, targetDir, deleteOriginal);
     })
     .on('unlink', (filePath) => {
       console.log(`[removed] ${filePath}`);
+      if (!isMatch(filePath)) return;
+      if (!inScope(filePath)) return;
+      const mirrored = mirrorPath(filePath, baseDir, projectName, targetDir);
+      cleanupIfDangling(mirrored);
     })
     .once('ready', () => {
       console.log('Watcher ready.\n');

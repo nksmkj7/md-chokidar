@@ -3,15 +3,21 @@
   "version": "1.0.0",
   "description": "",
   "main": "index.js",
+  "bin": {
+    "md-chokidar": "./cli.js"
+  },
   "scripts": {
-    "watch-agents": "nodemon index.js"
+    "watch-agents": "nodemon index.js",
+    "cli": "node cli.js"
   },
   "keywords": [],
   "author": "",
   "license": "ISC",
   "type": "commonjs",
   "dependencies": {
-    "chokidar": "^5.0.0"
+    "chokidar": "^5.0.0",
+    "picocolors": "^1.1.1",
+    "prompts": "^2.4.2"
   },
   "devDependencies": {
     "nodemon": "^3.1.11"

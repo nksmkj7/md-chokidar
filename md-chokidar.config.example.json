@@ -1,0 +1,13 @@
+{
+  "baseDir": "/absolute/path/to/your/centralized-store",
+  "fileToWatch": [
+    "*.md",
+    "*.mdc"
+  ],
+  "startWithScan": true,
+  "deleteOriginal": false,
+  "projects": [
+    { "name": "my-app", "path": "/absolute/path/to/my-app" },
+    { "name": "another-app", "path": "/absolute/path/to/another-app", "fileToWatch": ["*.md"] }
+  ]
+}
